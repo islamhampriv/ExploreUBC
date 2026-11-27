@@ -3,7 +3,6 @@ package com.exploreUBC.cpen321application.ui.map
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Looper
 import android.view.View
 import android.widget.Toast
 import com.example.cpen321application.maps.GoogleMapsApiClient
@@ -73,9 +72,8 @@ class CampusMapController(
     private var popularPlacesEnabled = true
     private var popularPlacesJob: Job? = null
     private var onMapClick: () -> Unit = {}
-    private val campusCenter = LatLng(49.2606, -123.2460)
 
-    fun start() = onMainThread {
+    fun start() = binding.onMainThread {
         MapsInitializer.initialize(context.applicationContext)
 
         binding.checkboxPopular.visibility = View.GONE
@@ -107,14 +105,19 @@ class CampusMapController(
         binding.map.getMapAsync(::onMapReady)
     }
 
-    fun setMyLocationEnabled(enabled: Boolean) = onMainThread {
+    fun setMyLocationEnabled(enabled: Boolean) = binding.onMainThread {
         showMyLocation = enabled
         if (::map.isInitialized && enabled) {
-            map.isMyLocationEnabled = true
+            enableMyLocation()
+            if (popularPlacesEnabled && popularPlacesJob == null) {
+                popularPlacesJob = scope.launch { loadPopularPlaces() }
+            }
+        } else if (::map.isInitialized && !enabled && mode == MapLayerMode.POPULAR_PLACES) {
+            showPopularPlacesFailure(R.string.map_location_permission_required)
         }
     }
 
-    fun showItineraryMap(itineraryMap: ItineraryMap, title: String) = onMainThread {
+    fun showItineraryMap(itineraryMap: ItineraryMap, title: String) = binding.onMainThread {
         if (mode == MapLayerMode.TRIP_ROUTES) {
             pendingItineraryMap = itineraryMap
             pendingOverlayTitle = title
@@ -124,14 +127,18 @@ class CampusMapController(
         }
     }
 
-    fun setPopularPlacesEnabled(enabled: Boolean) = onMainThread {
+    fun setPopularPlacesEnabled(enabled: Boolean) = binding.onMainThread {
         if (popularPlacesEnabled != enabled) {
             popularPlacesEnabled = enabled
             if (::map.isInitialized) {
                 if (enabled) {
                     binding.textMapStatus.setText(R.string.map_loading_popular)
                     binding.textMapStatus.visibility = View.VISIBLE
-                    popularPlacesJob = scope.launch { loadPopularPlaces() }
+                    if (context.hasMapLocationPermission()) {
+                        popularPlacesJob = scope.launch { loadPopularPlaces() }
+                    } else if (mode == MapLayerMode.POPULAR_PLACES) {
+                        showPopularPlacesFailure(R.string.map_location_permission_required)
+                    }
                 } else {
                     popularPlacesJob?.cancel()
                     popularPlacesFailed = false
@@ -153,21 +160,21 @@ class CampusMapController(
         }
     }
 
-    fun setControlBottomInset(bottomPx: Int) = onMainThread {
+    fun setControlBottomInset(bottomPx: Int) = binding.onMainThread {
         controlBottomInsetPx = bottomPx.coerceAtLeast(0)
         if (::map.isInitialized) {
             map.setPadding(0, 0, 0, controlBottomInsetPx)
         }
     }
 
-    fun setOnMapClickListener(listener: () -> Unit) = onMainThread {
+    fun setOnMapClickListener(listener: () -> Unit) = binding.onMainThread {
         onMapClick = listener
         if (::map.isInitialized) {
             map.setOnMapClickListener { onMapClick() }
         }
     }
 
-    fun setTravelMode(tripMode: TripTravelMode) = onMainThread {
+    fun setTravelMode(tripMode: TripTravelMode) = binding.onMainThread {
         if (mode == MapLayerMode.TRIP_ROUTES) {
             val shouldRedraw = travelMode != tripMode && ::map.isInitialized
             travelMode = tripMode
@@ -178,7 +185,7 @@ class CampusMapController(
         }
     }
 
-    fun setSelectedRoute(routeKey: String?) = onMainThread {
+    fun setSelectedRoute(routeKey: String?) = binding.onMainThread {
         val shouldRedraw = selectedRouteKey != routeKey && ::map.isInitialized
         selectedRouteKey = routeKey
         if (shouldRedraw) {
@@ -186,15 +193,14 @@ class CampusMapController(
         }
     }
 
-    private fun onMapReady(googleMap: GoogleMap) = onMainThread {
+    private fun onMapReady(googleMap: GoogleMap) = binding.onMainThread {
         map = googleMap
         map.setPadding(0, 0, 0, controlBottomInsetPx)
         map.uiSettings.isZoomControlsEnabled = true
         map.uiSettings.isCompassEnabled = true
         map.uiSettings.isMapToolbarEnabled = true
-        map.moveCamera(CameraUpdateFactory.newLatLngZoom(campusCenter, 14.5f))
         if (showMyLocation || context.hasMapLocationPermission()) {
-            map.isMyLocationEnabled = true
+            enableMyLocation()
         }
 
         map.setOnMapLoadedCallback { onMapTilesLoaded() }
@@ -216,8 +222,10 @@ class CampusMapController(
         if (itineraryMap != null) {
             renderItineraryMap(itineraryMap, pendingOverlayTitle)
         }
-        if (popularPlacesEnabled) {
+        if (popularPlacesEnabled && context.hasMapLocationPermission()) {
             popularPlacesJob = scope.launch { loadPopularPlaces() }
+        } else if (popularPlacesEnabled && mode == MapLayerMode.POPULAR_PLACES) {
+            showPopularPlacesFailure(R.string.map_location_permission_required)
         }
     }
 
@@ -355,8 +363,20 @@ class CampusMapController(
             popularMarkers.clear()
         }
 
+        if (!context.hasMapLocationPermission()) {
+            showPopularPlacesFailure(R.string.map_location_permission_required)
+            return
+        }
+        val center = context.currentMapLocation()
+        if (center == null) {
+            showPopularPlacesFailure(R.string.map_location_unavailable)
+            return
+        }
+        if (mode == MapLayerMode.POPULAR_PLACES && renderedPoints.isEmpty()) {
+            map.moveCamera(CameraUpdateFactory.newLatLngZoom(center, 14.5f))
+        }
         val places = try {
-            withContext(Dispatchers.IO) { mapsApi.fetchPopularPlaces(campusCenter) }
+            withContext(Dispatchers.IO) { mapsApi.fetchPopularPlaces(center) }
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
@@ -371,13 +391,24 @@ class CampusMapController(
         }
     }
 
-    private fun showPopularPlacesFailure() {
+    private fun enableMyLocation() {
+        try {
+            map.isMyLocationEnabled = true
+        } catch (_: SecurityException) {
+            showMyLocation = false
+            if (mode == MapLayerMode.POPULAR_PLACES) {
+                showPopularPlacesFailure(R.string.map_location_permission_required)
+            }
+        }
+    }
+
+    private fun showPopularPlacesFailure(messageId: Int = R.string.map_popular_failed) {
         popularPlacesFailed = true
         popularPlacesCount = null
         if (mode == MapLayerMode.POPULAR_PLACES) {
             binding.map.visibility = View.INVISIBLE
         }
-        binding.textMapStatus.setText(R.string.map_popular_failed)
+        binding.textMapStatus.setText(messageId)
         binding.textMapStatus.visibility = View.VISIBLE
         binding.textMapStatus.setOnClickListener {
             binding.textMapStatus.setText(R.string.map_loading_popular)
@@ -424,11 +455,4 @@ class CampusMapController(
         }
     }
 
-    private fun onMainThread(action: () -> Unit) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            action()
-        } else {
-            binding.root.post(action)
-        }
-    }
 }

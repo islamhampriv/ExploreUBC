@@ -98,36 +98,56 @@ class GoogleMapsApiClient(
         val key = placesApiKey.ifBlank { mapsApiKey }
         if (key.isBlank() || key == "YOUR_API_KEY") return null
 
-        val uri = Uri.parse("https://maps.googleapis.com/maps/api/place/nearbysearch/json").buildUpon()
-            .appendQueryParameter("location", "${center.latitude},${center.longitude}")
-            .appendQueryParameter("radius", "3000")
-            .appendQueryParameter("type", "tourist_attraction")
-            .appendQueryParameter("key", key)
-            .build()
+        val requestBody = JSONObject()
+            .put("includedTypes", JSONArray().put("tourist_attraction"))
+            .put("maxResultCount", 8)
+            .put("rankPreference", "POPULARITY")
+            .put(
+                "locationRestriction",
+                JSONObject().put(
+                    "circle",
+                    JSONObject()
+                        .put(
+                            "center",
+                            JSONObject()
+                                .put("latitude", center.latitude)
+                                .put("longitude", center.longitude),
+                        )
+                        .put("radius", 3000.0),
+                ),
+            )
+        val json = postJson(
+            Uri.parse("https://places.googleapis.com/v1/places:searchNearby"),
+            key,
+            requestBody,
+            "places.displayName,places.formattedAddress,places.location,places.types",
+        ) ?: return null
+        if (json.has("error")) return null
 
-        val json = getJson(uri) ?: return null
-        if (json.optString("status") == "ZERO_RESULTS") return emptyList()
-        if (json.optString("status") != "OK") return null
-
-        val results = json.optJSONArray("results") ?: return emptyList()
+        val results = json.optJSONArray("places") ?: return emptyList()
         return buildList {
             for (i in 0 until minOf(results.length(), 8)) {
                 val place = results.optJSONObject(i) ?: continue
-                val location = place.optJSONObject("geometry")?.optJSONObject("location") ?: continue
+                val location = place.optJSONObject("location") ?: continue
                 val types = place.optJSONArray("types")
                 add(
                     PopularPlace(
-                        name = place.optString("name"),
+                        name = place.optJSONObject("displayName")?.optString("text").orEmpty(),
                         category = types?.optString(0)?.replace('_', ' ').orEmpty().ifBlank { "Place" },
-                        address = place.optString("vicinity"),
-                        location = LatLng(location.getDouble("lat"), location.getDouble("lng"))
+                        address = place.optString("formattedAddress"),
+                        location = LatLng(location.getDouble("latitude"), location.getDouble("longitude"))
                     )
                 )
             }
         }
     }
 
-    private fun postJson(uri: Uri, apiKey: String, body: JSONObject): JSONObject? {
+    private fun postJson(
+        uri: Uri,
+        apiKey: String,
+        body: JSONObject,
+        fieldMask: String = "suggestions.placePrediction",
+    ): JSONObject? {
         val connection = (URL(uri.toString()).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 8_000
@@ -135,7 +155,7 @@ class GoogleMapsApiClient(
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("X-Goog-Api-Key", apiKey)
-            setRequestProperty("X-Goog-FieldMask", "suggestions.placePrediction")
+            setRequestProperty("X-Goog-FieldMask", fieldMask)
         }
         return try {
             connection.outputStream.bufferedWriter().use { writer ->
@@ -155,24 +175,4 @@ class GoogleMapsApiClient(
         }
     }
 
-    private fun getJson(uri: Uri): JSONObject? {
-        val connection = (URL(uri.toString()).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 8_000
-            readTimeout = 8_000
-        }
-        return try {
-            val responseCode = connection.responseCode
-            val responseStream = if (responseCode in 200..299) {
-                connection.inputStream
-            } else {
-                connection.errorStream ?: return null
-            }
-            JSONObject(responseStream.bufferedReader().use { it.readText() })
-        } catch (_: Exception) {
-            null
-        } finally {
-            connection.disconnect()
-        }
-    }
 }
